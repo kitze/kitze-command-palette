@@ -1,4 +1,6 @@
 import * as React from "react";
+import { hydrateRoot } from "react-dom/client";
+import { renderToString } from "react-dom/server";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -852,13 +854,14 @@ describe("CommandPalette customization & @kitze/hotkeys integration", () => {
     const combobox = screen.getByRole("combobox");
     fireEvent.change(combobox, { target: { value: "async" } });
 
-    // AbortError should NOT trigger error state or callback
+    // AbortError should NOT trigger error state or callback AND must clear loading state
     await act(async () => {
       vi.advanceTimersByTime(30);
       await Promise.resolve();
     });
     expect(onError).not.toHaveBeenCalled();
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
 
     // Real error renders custom renderError and retry recovers
     mode = "fail";
@@ -882,5 +885,719 @@ describe("CommandPalette customization & @kitze/hotkeys integration", () => {
       document.querySelectorAll("[data-kitze-cp-group-heading]"),
     ).map((el) => el.textContent);
     expect(headings).toEqual(["Search Results", "Local"]);
+  });
+});
+
+describe("Astra regression tests", () => {
+  it("clears previous async results when typing a new query so stale commands cannot be executed", async () => {
+    vi.useFakeTimers();
+    const runA = vi.fn();
+    const runB = vi.fn();
+    let resolveB: ((items: CommandItem[]) => void) | null = null;
+
+    const asyncSearch = vi.fn((query: string) => {
+      if (query === "alpha") {
+        return Promise.resolve([
+          { id: "a-1", label: "Alpha Action", onSelect: runA },
+        ]);
+      }
+      return new Promise<CommandItem[]>((resolve) => {
+        resolveB = resolve;
+      });
+    });
+
+    render(
+      <CommandPalette
+        open
+        groups={[]}
+        asyncSearch={asyncSearch}
+        debounceMs={100}
+        minQueryLength={2}
+      />,
+    );
+
+    const combobox = screen.getByRole("combobox");
+    fireEvent.change(combobox, { target: { value: "alpha" } });
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Alpha Action")).toBeTruthy();
+
+    // Enter query B and press Enter BEFORE query B resolves
+    fireEvent.change(combobox, { target: { value: "beta" } });
+    expect(screen.queryByText("Alpha Action")).toBeNull();
+    fireEvent.keyDown(combobox, { key: "Enter" });
+    expect(runA).not.toHaveBeenCalled();
+
+    // Even during loading phase, A is neither visible nor executable
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(screen.queryByText("Alpha Action")).toBeNull();
+    fireEvent.keyDown(combobox, { key: "Enter" });
+    expect(runA).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveB?.([{ id: "b-1", label: "Beta Action", onSelect: runB }]);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Beta Action")).toBeTruthy();
+    fireEvent.keyDown(combobox, { key: "Enter" });
+    expect(runB).toHaveBeenCalledTimes(1);
+    expect(runA).not.toHaveBeenCalled();
+  });
+
+  it("handles synchronous throws from asyncSearch for both zero and nonzero debounceMs", async () => {
+    vi.useFakeTimers();
+    const onError = vi.fn();
+    const syncThrowSearch = vi.fn(() => {
+      throw new Error("sync boom");
+    });
+
+    const { rerender } = render(
+      <CommandPalette
+        open
+        groups={[]}
+        asyncSearch={syncThrowSearch}
+        debounceMs={0}
+        minQueryLength={2}
+        onAsyncSearchError={onError}
+      />,
+    );
+
+    const combobox = screen.getByRole("combobox");
+    await act(async () => {
+      fireEvent.change(combobox, { target: { value: "ab" } });
+      await Promise.resolve();
+    });
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alert").textContent).toContain("Search failed.");
+
+    onError.mockClear();
+    rerender(
+      <CommandPalette
+        open
+        groups={[]}
+        asyncSearch={syncThrowSearch}
+        debounceMs={50}
+        minQueryLength={2}
+        onAsyncSearchError={onError}
+      />,
+    );
+    fireEvent.change(combobox, { target: { value: "abc" } });
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+      await Promise.resolve();
+    });
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alert").textContent).toContain("Search failed.");
+  });
+
+  it("handles null and function-valued promise rejections in asyncSearch", async () => {
+    vi.useFakeTimers();
+    const receivedErrors: unknown[] = [];
+    const fnError = () => "function-rejection";
+    let rejectValue: unknown = null;
+
+    const asyncSearch = vi.fn(() => Promise.reject(rejectValue));
+
+    render(
+      <CommandPalette
+        open
+        groups={[]}
+        asyncSearch={asyncSearch}
+        debounceMs={0}
+        minQueryLength={2}
+        onAsyncSearchError={(err) => receivedErrors.push(err)}
+        renderError={({ error }) => (
+          <span data-testid="custom-err">
+            {typeof error === "function" ? "fn-err" : String(error)}
+          </span>
+        )}
+      />,
+    );
+
+    const combobox = screen.getByRole("combobox");
+    await act(async () => {
+      fireEvent.change(combobox, { target: { value: "aa" } });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("custom-err").textContent).toBe("null");
+    expect(receivedErrors[0]).toBeNull();
+
+    rejectValue = fnError;
+    await act(async () => {
+      fireEvent.change(combobox, { target: { value: "bb" } });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("custom-err").textContent).toBe("fn-err");
+    expect(receivedErrors[1]).toBe(fnError);
+  });
+
+  it("invalidates in-flight async search and results when asyncSearchKey changes", async () => {
+    vi.useFakeTimers();
+    let resolveA: ((items: CommandItem[]) => void) | null = null;
+    const signalsA: AbortSignal[] = [];
+
+    const searchA = vi.fn((_q: string, signal: AbortSignal) => {
+      signalsA.push(signal);
+      return new Promise<CommandItem[]>((resolve) => {
+        resolveA = resolve;
+      });
+    });
+    const searchB = vi.fn(async () => [
+      { id: "ws-b", label: "Workspace B Result" },
+    ]);
+
+    const { rerender } = render(
+      <CommandPalette
+        open
+        groups={[]}
+        query="docs"
+        asyncSearch={searchA}
+        asyncSearchKey="ws-a"
+        debounceMs={50}
+        minQueryLength={2}
+      />,
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    expect(searchA).toHaveBeenCalledTimes(1);
+    expect(signalsA[0]?.aborted).toBe(false);
+
+    // Switch backend via asyncSearchKey while query remains "docs"
+    rerender(
+      <CommandPalette
+        open
+        groups={[]}
+        query="docs"
+        asyncSearch={searchB}
+        asyncSearchKey="ws-b"
+        debounceMs={50}
+        minQueryLength={2}
+      />,
+    );
+    expect(signalsA[0]?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveA?.([{ id: "ws-a", label: "Workspace A Stale" }]);
+      vi.advanceTimersByTime(50);
+      await Promise.resolve();
+    });
+
+    expect(searchB).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Workspace A Stale")).toBeNull();
+    expect(screen.getByText("Workspace B Result")).toBeTruthy();
+  });
+
+  it("catches sync throws and rejected promises in item.onSelect via onCommandError without unhandled rejections", async () => {
+    const onSelectItem = vi.fn();
+    const onCommandError = vi.fn();
+    const syncErr = new Error("sync command fail");
+    const asyncErr = new Error("async command fail");
+
+    const items: CommandItem[] = [
+      {
+        id: "sync-throw",
+        label: "Sync Throw",
+        keepOpen: true,
+        onSelect: () => {
+          throw syncErr;
+        },
+      },
+      {
+        id: "async-reject",
+        label: "Async Reject",
+        keepOpen: true,
+        onSelect: () => Promise.reject(asyncErr),
+      },
+      {
+        id: "async-ok",
+        label: "Async Success",
+        keepOpen: true,
+        onSelect: async () => {
+          await Promise.resolve();
+        },
+      },
+    ];
+
+    render(
+      <CommandPalette
+        open
+        items={items}
+        onSelectItem={onSelectItem}
+        onCommandError={onCommandError}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("Sync Throw"));
+    expect(onCommandError).toHaveBeenCalledWith(syncErr, items[0]);
+    expect(onSelectItem).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText("Async Reject"));
+      await Promise.resolve();
+    });
+    expect(onCommandError).toHaveBeenCalledWith(asyncErr, items[1]);
+    expect(onSelectItem).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText("Async Success"));
+      await Promise.resolve();
+    });
+    expect(onSelectItem).toHaveBeenCalledTimes(1);
+    expect(onSelectItem).toHaveBeenCalledWith(items[2]);
+  });
+
+  it("prevents infinite loops when a component uses both useCommandPalette and inline useCommandGroup, and preserves insertion order on updates", () => {
+    let renderCount = 0;
+    const onSave = vi.fn();
+
+    function DualConsumer({ version }: { version: number }) {
+      renderCount += 1;
+      const { open } = useCommandPalette();
+      useCommandGroup({
+        id: "group-a",
+        heading: "Group A",
+        items: [
+          {
+            id: "save",
+            label: `Save v${version}`,
+            onSelect: () => onSave(version, open),
+          },
+        ],
+      });
+      return <span data-testid="dual-open">{String(open)}</span>;
+    }
+
+    function SecondGroup() {
+      useCommandGroup(
+        () => ({
+          id: "group-b",
+          heading: "Group B",
+          items: [{ id: "other", label: "Other" }],
+        }),
+        [],
+      );
+      return null;
+    }
+
+    const { rerender } = render(
+      <CommandPaletteProvider defaultOpen>
+        <DualConsumer version={1} />
+        <SecondGroup />
+        <CommandPalette />
+      </CommandPaletteProvider>,
+    );
+
+    expect(renderCount).toBeLessThan(10);
+    const headingsBefore = Array.from(
+      document.querySelectorAll("[data-kitze-cp-group-heading]"),
+    ).map((el) => el.textContent);
+    expect(headingsBefore).toEqual(["Group A", "Group B"]);
+
+    // Update Group A's items -> Group A stays BEFORE Group B and uses latest callback
+    rerender(
+      <CommandPaletteProvider defaultOpen>
+        <DualConsumer version={2} />
+        <SecondGroup />
+        <CommandPalette />
+      </CommandPaletteProvider>,
+    );
+
+    const headingsAfter = Array.from(
+      document.querySelectorAll("[data-kitze-cp-group-heading]"),
+    ).map((el) => el.textContent);
+    expect(headingsAfter).toEqual(["Group A", "Group B"]);
+
+    fireEvent.click(screen.getByText("Save v2"));
+    expect(onSave).toHaveBeenCalledWith(2, true);
+  });
+
+  it("keeps controlled open state and query consistent when parent declines close, and resets query on committed external close", () => {
+    const onOpenChange = vi.fn();
+    const onQueryChange = vi.fn();
+
+    function ProviderControls() {
+      const { togglePalette, query, setQuery } = useCommandPalette();
+      return (
+        <div>
+          <span data-testid="q">{query}</span>
+          <button type="button" onClick={togglePalette}>
+            Toggle
+          </button>
+          <button type="button" onClick={() => setQuery("draft")}>
+            TypeDraft
+          </button>
+        </div>
+      );
+    }
+
+    const { rerender } = render(
+      <CommandPaletteProvider
+        open={true}
+        onOpenChange={onOpenChange}
+        onQueryChange={onQueryChange}
+      >
+        <ProviderControls />
+        <CommandPalette groups={baseGroups} />
+      </CommandPaletteProvider>,
+    );
+
+    fireEvent.click(screen.getByText("TypeDraft"));
+    expect(screen.getByTestId("q").textContent).toBe("draft");
+
+    // Parent ignores both toggle requests -> both request false and query stays intact
+    fireEvent.click(screen.getByText("Toggle"));
+    fireEvent.click(screen.getByText("Toggle"));
+    expect(onOpenChange).toHaveBeenNthCalledWith(1, false);
+    expect(onOpenChange).toHaveBeenNthCalledWith(2, false);
+    expect(screen.getByTestId("q").textContent).toBe("draft");
+
+    // External close -> query resets once
+    onQueryChange.mockClear();
+    rerender(
+      <CommandPaletteProvider
+        open={false}
+        onOpenChange={onOpenChange}
+        onQueryChange={onQueryChange}
+      >
+        <ProviderControls />
+        <CommandPalette groups={baseGroups} />
+      </CommandPaletteProvider>,
+    );
+    expect(screen.getByTestId("q").textContent).toBe("");
+    expect(onQueryChange).toHaveBeenCalledTimes(1);
+    expect(onQueryChange).toHaveBeenCalledWith("");
+  });
+
+  it("respects resetQueryOnClose={false} on CommandPalette inside CommandPaletteProvider and resets externally controlled standalone query", () => {
+    function ProviderHarness() {
+      const { closePalette, query, setQuery } = useCommandPalette();
+      return (
+        <div>
+          <span data-testid="pq">{query}</span>
+          <button type="button" onClick={() => setQuery("keep-me")}>
+            SetQ
+          </button>
+          <button type="button" onClick={closePalette}>
+            CloseP
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <CommandPaletteProvider defaultOpen>
+        <ProviderHarness />
+        <CommandPalette groups={baseGroups} resetQueryOnClose={false} />
+      </CommandPaletteProvider>,
+    );
+
+    fireEvent.click(screen.getByText("SetQ"));
+    fireEvent.click(screen.getByText("CloseP"));
+    expect(screen.getByTestId("pq").textContent).toBe("keep-me");
+  });
+
+  it("hydrates initially open portal and inline palettes without hydration errors and focuses input", () => {
+    const recoverableErrors: unknown[] = [];
+
+    for (const portal of [true, false]) {
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const html = renderToString(
+        <CommandPalette open portal={portal} groups={baseGroups} />,
+      );
+      container.innerHTML = html;
+
+      let root: ReturnType<typeof hydrateRoot> | null = null;
+      act(() => {
+        root = hydrateRoot(
+          container,
+          <CommandPalette open portal={portal} groups={baseGroups} />,
+          {
+            onRecoverableError: (err) => recoverableErrors.push(err),
+          },
+        );
+      });
+
+      const combobox = screen.getByRole("combobox");
+      expect(document.activeElement).toBe(combobox);
+
+      act(() => {
+        root?.unmount();
+      });
+      container.remove();
+    }
+
+    expect(recoverableErrors).toEqual([]);
+  });
+
+  it("scopes Arrow/Home/End/Enter to the combobox, protects footer controls, and prevents form submit on Enter with zero matches", () => {
+    const onExec = vi.fn();
+    const onSubmit = vi.fn((e: React.FormEvent) => e.preventDefault());
+
+    render(
+      <form onSubmit={onSubmit}>
+        <CommandPalette
+          open
+          portal={false}
+          items={[{ id: "run", label: "Run Something", onSelect: onExec }]}
+          renderFooter={() => (
+            <div>
+              <textarea aria-label="Footer Notes" />
+              <select aria-label="Footer Filter">
+                <option value="all">All</option>
+                <option value="open">Open</option>
+              </select>
+            </div>
+          )}
+        />
+      </form>,
+    );
+
+    const textarea = screen.getByLabelText("Footer Notes");
+    textarea.focus();
+    const enterOnTextarea = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    textarea.dispatchEvent(enterOnTextarea);
+    expect(enterOnTextarea.defaultPrevented).toBe(false);
+    expect(onExec).not.toHaveBeenCalled();
+
+    const arrowOnSelect = new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      bubbles: true,
+      cancelable: true,
+    });
+    screen.getByLabelText("Footer Filter").dispatchEvent(arrowOnSelect);
+    expect(arrowOnSelect.defaultPrevented).toBe(false);
+
+    // Zero matches + Enter in combobox must preventDefault so surrounding form doesn't submit
+    const combobox = screen.getByPlaceholderText("Type a command or search...");
+    fireEvent.change(combobox, { target: { value: "zzzz-no-match" } });
+    const enterOnEmpty = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    combobox.dispatchEvent(enterOnEmpty);
+    expect(enterOnEmpty.defaultPrevented).toBe(true);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("excludes non-tabbable, hidden, inert, and disabled-fieldset controls from Tab focus trap", () => {
+    render(
+      <CommandPalette
+        open
+        groups={baseGroups}
+        renderFooter={() => (
+          <div>
+            <button type="button">Visible Footer</button>
+            <button type="button" tabIndex={-1}>
+              NegTab
+            </button>
+            <input type="hidden" value="secret" />
+            <button type="button" style={{ display: "none" }}>
+              CssHidden
+            </button>
+            <button type="button" style={{ visibility: "hidden" }}>
+              VisHidden
+            </button>
+            <div hidden>
+              <button type="button">HiddenAncestor</button>
+            </div>
+            <div inert={true as unknown as boolean}>
+              <button type="button">InertAncestor</button>
+            </div>
+            <fieldset disabled>
+              <button type="button">FieldsetDisabled</button>
+            </fieldset>
+          </div>
+        )}
+      />,
+    );
+
+    const combobox = screen.getByRole("combobox");
+    const visibleFooter = screen.getByText("Visible Footer");
+
+    // Shift+Tab from combobox should jump directly to Visible Footer (not any hidden/negTab/disabled element)
+    combobox.focus();
+    fireEvent.keyDown(combobox, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(visibleFooter);
+
+    // Tab from Visible Footer should wrap back to combobox
+    fireEvent.keyDown(visibleFooter, { key: "Tab" });
+    expect(document.activeElement).toBe(combobox);
+  });
+
+  it("keeps error/retry outside role=listbox and restores focus to combobox when retrying", async () => {
+    vi.useFakeTimers();
+    let fail = true;
+    const asyncSearch = vi.fn(async () => {
+      if (fail) {
+        throw new Error("boom");
+      }
+      return [{ id: "ok", label: "Recovered" }];
+    });
+
+    render(
+      <CommandPalette
+        open
+        groups={[]}
+        asyncSearch={asyncSearch}
+        debounceMs={0}
+        minQueryLength={2}
+      />,
+    );
+
+    const combobox = screen.getByRole("combobox");
+    await act(async () => {
+      fireEvent.change(combobox, { target: { value: "test" } });
+      await Promise.resolve();
+    });
+
+    const listbox = screen.getByRole("listbox");
+    const alert = screen.getByRole("alert");
+    expect(listbox.contains(alert)).toBe(false);
+
+    const retryBtn = screen.getByText("Retry");
+    retryBtn.focus();
+    expect(document.activeElement).toBe(retryBtn);
+
+    fail = false;
+    await act(async () => {
+      fireEvent.click(retryBtn);
+      await Promise.resolve();
+    });
+
+    expect(document.activeElement).toBe(combobox);
+    expect(screen.getByText("Recovered")).toBeTruthy();
+  });
+
+  it("restores focus when an open palette is unmounted directly", () => {
+    function ConditionalMount() {
+      const [mounted, setMounted] = React.useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setMounted(true)}>
+            MountOpen
+          </button>
+          <button type="button" onClick={() => setMounted(false)}>
+            UnmountOpen
+          </button>
+          {mounted && <CommandPalette open groups={baseGroups} />}
+        </div>
+      );
+    }
+
+    render(<ConditionalMount />);
+    const trigger = screen.getByText("MountOpen");
+    trigger.focus();
+    fireEvent.click(trigger);
+    expect(document.activeElement).toBe(screen.getByRole("combobox"));
+
+    fireEvent.click(screen.getByText("UnmountOpen"));
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("ignores repeated global shortcut events and already-prevented events across multiple palettes", () => {
+    render(
+      <div>
+        <CommandPalette
+          groups={baseGroups}
+          platform="mac"
+          ariaLabel="First Palette"
+        />
+        <CommandPalette
+          groups={baseGroups}
+          platform="mac"
+          ariaLabel="Second Palette"
+        />
+      </div>,
+    );
+
+    // Repeat event should not open
+    fireEvent.keyDown(window, { key: "k", metaKey: true, repeat: true });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Non-repeat opens ONLY the first palette because first listener calls preventDefault()
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const dialogs = screen.getAllByRole("dialog");
+    expect(dialogs).toHaveLength(1);
+    expect(dialogs[0]?.getAttribute("aria-label")).toBe("First Palette");
+
+    // Holding Cmd+K (repeat: true) does not close it
+    fireEvent.keyDown(window, { key: "k", metaKey: true, repeat: true });
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  });
+
+  it("does not collide active selection keys for ('a::b', 'c') vs ('a', 'b::c')", () => {
+    const groupsOrder1: CommandGroup[] = [
+      {
+        id: "a::b",
+        heading: "First",
+        items: [{ id: "c", label: "First C" }],
+      },
+      {
+        id: "a",
+        heading: "Second",
+        items: [{ id: "b::c", label: "Second BC" }],
+      },
+    ];
+    const groupsOrder2: CommandGroup[] = [groupsOrder1[1]!, groupsOrder1[0]!];
+
+    const { rerender } = render(
+      <CommandPalette open groups={groupsOrder1} />,
+    );
+
+    // First item ("a::b", "c") is initially active
+    expect(
+      screen.getByText("First C").closest('[role="option"]')?.getAttribute("aria-selected"),
+    ).toBe("true");
+
+    // Reorder groups: selection MUST stay on ("a::b", "c"), not jump to ("a", "b::c")
+    rerender(<CommandPalette open groups={groupsOrder2} />);
+    expect(
+      screen.getByText("First C").closest('[role="option"]')?.getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(
+      screen.getByText("Second BC").closest('[role="option"]')?.getAttribute("aria-selected"),
+    ).toBe("false");
+  });
+
+  it("accepts specialized CommandItem<TMeta> directly in CommandPalette props", () => {
+    type DocumentItem = CommandItem<{ readonly documentId: string }>;
+    const observed: string[] = [];
+    const docItem: DocumentItem = {
+      id: "doc-1",
+      label: "Open Spec",
+      meta: { documentId: "spec-42" },
+      onSelect: (entry) => {
+        if (entry.meta) {
+          observed.push(entry.meta.documentId);
+        }
+      },
+    };
+
+    render(
+      <CommandPalette
+        open
+        items={[docItem]}
+        onSelectItem={(entry) => {
+          if (entry.meta) {
+            observed.push(`after:${entry.meta.documentId}`);
+          }
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("Open Spec"));
+    expect(observed).toEqual(["spec-42", "after:spec-42"]);
   });
 });

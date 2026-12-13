@@ -1,6 +1,6 @@
 import type {
   CommandGroup,
-  CommandItem,
+  CommandItemBase,
   CommandMatchField,
   CommandPaletteFilterOptions,
   FilteredCommandGroup,
@@ -61,18 +61,137 @@ function mergeIndices(
   return ranges;
 }
 
+interface NormalizedText {
+  readonly target: string;
+  readonly origStart: Int32Array | null;
+  readonly origEnd: Int32Array | null;
+}
+
+function normalizeTargetText(
+  text: string,
+  caseSensitive: boolean,
+): NormalizedText {
+  if (caseSensitive) {
+    return { target: text, origStart: null, origEnd: null };
+  }
+  const lower = text.toLowerCase();
+  if (lower.length === text.length) {
+    return { target: lower, origStart: null, origEnd: null };
+  }
+
+  let target = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+
+  for (let i = 0; i < text.length; ) {
+    const codePoint = text.codePointAt(i)!;
+    const step = codePoint > 0xffff ? 2 : 1;
+    const chunk = text.slice(i, i + step);
+    const lowered = chunk.toLowerCase();
+    target += lowered;
+    if (lowered.length === step) {
+      for (let k = 0; k < step; k++) {
+        starts.push(i + k);
+        ends.push(i + k + 1);
+      }
+    } else {
+      for (let k = 0; k < lowered.length; k++) {
+        starts.push(i);
+        ends.push(i + step);
+      }
+    }
+    i += step;
+  }
+
+  return {
+    target,
+    origStart: Int32Array.from(starts),
+    origEnd: Int32Array.from(ends),
+  };
+}
+
+function isWordBoundaryAtTarget(
+  originalText: string,
+  targetIndex: number,
+  origStart: Int32Array | null,
+): boolean {
+  if (targetIndex <= 0) {
+    return true;
+  }
+  if (!origStart) {
+    return isWordBoundary(originalText, targetIndex);
+  }
+  const origIndex = origStart[targetIndex]!;
+  if (origIndex === origStart[targetIndex - 1]!) {
+    return false;
+  }
+  return isWordBoundary(originalText, origIndex);
+}
+
+function mapTargetRange(
+  tStart: number,
+  tEnd: number,
+  normalized: NormalizedText,
+  originalLength: number,
+): readonly [number, number] {
+  if (!normalized.origStart || !normalized.origEnd) {
+    return [tStart, tEnd];
+  }
+  const oStart = Math.max(
+    0,
+    Math.min(originalLength, normalized.origStart[tStart] ?? 0),
+  );
+  const oEnd = Math.max(
+    oStart,
+    Math.min(originalLength, normalized.origEnd[tEnd - 1] ?? originalLength),
+  );
+  return [oStart, oEnd];
+}
+
+function mapTargetPositionsToRanges(
+  positions: readonly number[],
+  normalized: NormalizedText,
+): (readonly [number, number])[] {
+  if (positions.length === 0) {
+    return [];
+  }
+  if (!normalized.origStart || !normalized.origEnd) {
+    return mergeIndices(positions);
+  }
+  const rawRanges: [number, number][] = [];
+  for (const pos of positions) {
+    const start = normalized.origStart[pos]!;
+    const end = normalized.origEnd[pos]!;
+    if (start < end) {
+      rawRanges.push([start, end]);
+    }
+  }
+  rawRanges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: [number, number][] = [];
+  for (const [start, end] of rawRanges) {
+    const last = merged[merged.length - 1];
+    if (!last || start > last[1]) {
+      merged.push([start, end]);
+    } else if (end > last[1]) {
+      last[1] = end;
+    }
+  }
+  return merged;
+}
+
 function findWordBoundaryMatch(
   originalText: string,
-  target: string,
+  normalized: NormalizedText,
   needle: string,
 ): number {
+  const target = normalized.target;
   let startIndex = 0;
   while (startIndex <= target.length - needle.length) {
     const idx = target.indexOf(needle, startIndex);
     if (idx === -1) {
       return -1;
     }
-    if (isWordBoundary(originalText, idx)) {
+    if (isWordBoundaryAtTarget(originalText, idx, normalized.origStart)) {
       return idx;
     }
     startIndex = idx + 1;
@@ -82,9 +201,10 @@ function findWordBoundaryMatch(
 
 function fuzzySubsequenceMatch(
   originalText: string,
-  target: string,
+  normalized: NormalizedText,
   needle: string,
 ): TextMatchResult {
+  const target = normalized.target;
   const nLen = needle.length;
   const tLen = target.length;
   if (nLen === 0 || nLen > tLen) {
@@ -102,15 +222,21 @@ function fuzzySubsequenceMatch(
     return { score: 0 };
   }
 
-  // Dynamic programming to pick the highest-quality subsequence alignment
-  // (preferring consecutive runs and word-boundary hits like acronyms).
+  // O(m * n) dynamic programming exploiting the capped gap penalty (gap >= 10 -> 3.5).
   const NEG_INF = -1e9;
-  // dp[i][j] = best score matching needle[0..i] ending at target[j]
+  const GAP_PENALTY = 0.35;
+  const MAX_GAP_PENALTY = 3.5;
+  const SATURATED_GAP = 10;
+
   const prevRow = new Float64Array(tLen).fill(NEG_INF);
   const currRow = new Float64Array(tLen).fill(NEG_INF);
-  const parent: Int32Array[] = Array.from({ length: nLen }, () =>
-    new Int32Array(tLen).fill(-1),
-  );
+  const parent = new Int32Array(nLen * tLen).fill(-1);
+  const boundaryFlags = new Uint8Array(tLen);
+  for (let j = 0; j < tLen; j++) {
+    if (isWordBoundaryAtTarget(originalText, j, normalized.origStart)) {
+      boundaryFlags[j] = 1;
+    }
+  }
 
   // Base row i = 0
   for (let j = 0; j < tLen; j++) {
@@ -118,7 +244,7 @@ function fuzzySubsequenceMatch(
       let s = 1;
       if (j === 0) {
         s += 6;
-      } else if (isWordBoundary(originalText, j)) {
+      } else if (boundaryFlags[j]) {
         s += 4;
       }
       // Small penalty for starting later in the string
@@ -129,13 +255,32 @@ function fuzzySubsequenceMatch(
 
   for (let i = 1; i < nLen; i++) {
     currRow.fill(NEG_INF);
+    const rowOffset = i * tLen;
+    let saturatedBest = NEG_INF;
+    let saturatedBestK = -1;
 
     for (let j = i; j < tLen; j++) {
+      const newlySaturatedK = j - SATURATED_GAP - 1;
+      if (newlySaturatedK >= i - 1) {
+        const satScore = prevRow[newlySaturatedK]!;
+        if (satScore > NEG_INF / 2 && satScore > saturatedBest) {
+          saturatedBest = satScore;
+          saturatedBestK = newlySaturatedK;
+        }
+      }
+
       if (target[j] === needle[i]) {
+        const boundaryBonus = boundaryFlags[j] ? 3.5 : 0;
         let best = NEG_INF;
         let bestK = -1;
 
-        for (let k = i - 1; k < j; k++) {
+        if (saturatedBestK !== -1) {
+          best = saturatedBest + 1 - MAX_GAP_PENALTY + boundaryBonus;
+          bestK = saturatedBestK;
+        }
+
+        const windowStart = Math.max(i - 1, j - SATURATED_GAP);
+        for (let k = windowStart; k < j; k++) {
           const prevScore = prevRow[k]!;
           if (prevScore <= NEG_INF / 2) {
             continue;
@@ -145,11 +290,9 @@ function fuzzySubsequenceMatch(
           if (gap === 0) {
             candidate += 5; // consecutive bonus
           } else {
-            candidate -= Math.min(gap * 0.35, 3.5);
+            candidate -= Math.min(gap * GAP_PENALTY, MAX_GAP_PENALTY);
           }
-          if (isWordBoundary(originalText, j)) {
-            candidate += 3.5;
-          }
+          candidate += boundaryBonus;
           if (candidate > best) {
             best = candidate;
             bestK = k;
@@ -157,7 +300,7 @@ function fuzzySubsequenceMatch(
         }
 
         currRow[j] = best;
-        parent[i]![j] = bestK;
+        parent[rowOffset + j] = bestK;
       }
     }
 
@@ -182,7 +325,7 @@ function fuzzySubsequenceMatch(
   let cursor = bestEndIdx;
   for (let i = nLen - 1; i >= 0; i--) {
     positions[i] = cursor;
-    cursor = parent[i]![cursor]!;
+    cursor = parent[i * tLen + cursor]!;
   }
 
   // Compute normalized fuzzy score in [0.15, 0.68]
@@ -190,7 +333,7 @@ function fuzzySubsequenceMatch(
   let boundaryCount = 0;
   for (let i = 0; i < positions.length; i++) {
     const pos = positions[i]!;
-    if (isWordBoundary(originalText, pos)) {
+    if (boundaryFlags[pos]) {
       boundaryCount++;
     }
     if (i > 0 && pos === positions[i - 1]! + 1) {
@@ -214,15 +357,16 @@ function fuzzySubsequenceMatch(
   const clamped = Math.max(0.15, Math.min(0.68, rawNormalized));
   return {
     score: Number(clamped.toFixed(4)),
-    indices: mergeIndices(positions),
+    indices: mapTargetPositionsToRanges(positions, normalized),
   };
 }
 
 function scoreSingleToken(
   originalText: string,
-  target: string,
+  normalized: NormalizedText,
   needle: string,
 ): TextMatchResult {
+  const target = normalized.target;
   if (!needle) {
     return { score: 1 };
   }
@@ -242,18 +386,25 @@ function scoreSingleToken(
     const score = 0.92 + compactness * 0.06;
     return {
       score: Number(Math.min(0.98, score).toFixed(4)),
-      indices: [[0, needle.length]],
+      indices: [mapTargetRange(0, needle.length, normalized, originalText.length)],
     };
   }
 
   // 3. Word-boundary prefix match (0.84 - 0.91)
-  const wordIdx = findWordBoundaryMatch(originalText, target, needle);
+  const wordIdx = findWordBoundaryMatch(originalText, normalized, needle);
   if (wordIdx !== -1) {
     const positionBonus = (1 - wordIdx / target.length) * 0.04;
     const score = 0.84 + compactness * 0.03 + positionBonus;
     return {
       score: Number(Math.min(0.91, score).toFixed(4)),
-      indices: [[wordIdx, wordIdx + needle.length]],
+      indices: [
+        mapTargetRange(
+          wordIdx,
+          wordIdx + needle.length,
+          normalized,
+          originalText.length,
+        ),
+      ],
     };
   }
 
@@ -264,12 +415,19 @@ function scoreSingleToken(
     const score = 0.72 + compactness * 0.06 + positionBonus;
     return {
       score: Number(Math.min(0.83, score).toFixed(4)),
-      indices: [[subIdx, subIdx + needle.length]],
+      indices: [
+        mapTargetRange(
+          subIdx,
+          subIdx + needle.length,
+          normalized,
+          originalText.length,
+        ),
+      ],
     };
   }
 
   // 5. Fuzzy subsequence match (0.15 - 0.68)
-  return fuzzySubsequenceMatch(originalText, target, needle);
+  return fuzzySubsequenceMatch(originalText, normalized, needle);
 }
 
 /**
@@ -296,11 +454,11 @@ export function scoreTextMatch(
   }
 
   const caseSensitive = options?.caseSensitive ?? false;
-  const target = caseSensitive ? text : text.toLowerCase();
+  const normalized = normalizeTargetText(text, caseSensitive);
   const needle = caseSensitive ? trimmedQuery : trimmedQuery.toLowerCase();
 
   // Direct full-query match first (exact, prefix, word-boundary, substring)
-  const direct = scoreSingleToken(text, target, needle);
+  const direct = scoreSingleToken(text, normalized, needle);
   const tokens = needle.split(/\s+/).filter(Boolean);
 
   if (tokens.length <= 1) {
@@ -319,7 +477,7 @@ export function scoreTextMatch(
   const allPositions: number[] = [];
 
   for (const token of tokens) {
-    const match = scoreSingleToken(text, target, token);
+    const match = scoreSingleToken(text, normalized, token);
     if (match.score <= 0) {
       // Fall back to direct fuzzy match (if spaces happened to match)
       return direct;
@@ -362,7 +520,7 @@ const FIELD_WEIGHTS = {
   shortcut: 0.5,
 } as const;
 
-function scoreItemSingleQuery<TItem extends CommandItem>(
+function scoreItemSingleQuery<TItem extends CommandItemBase>(
   item: TItem,
   query: string,
   options: {
@@ -435,7 +593,7 @@ function scoreItemSingleQuery<TItem extends CommandItem>(
  * Scores a single `CommandItem` against `query`. Returns `null` if excluded
  * (e.g. disabled when `includeDisabled` is `false`, or below `minScore`).
  */
-export function scoreCommandItem<TItem extends CommandItem>(
+export function scoreCommandItem<TItem extends CommandItemBase>(
   item: TItem,
   query: string,
   options?: CommandPaletteFilterOptions,
@@ -542,7 +700,7 @@ export function scoreCommandItem<TItem extends CommandItem>(
  * Matches across `label`, `keywords`, `subtitle`, `description`, `groupHeading`,
  * and shortcut text. Preserves original order on ties and when query is empty.
  */
-export function filterCommandItems<TItem extends CommandItem>(
+export function filterCommandItems<TItem extends CommandItemBase>(
   items: readonly TItem[],
   query: string,
   options?: CommandPaletteFilterOptions,
@@ -571,7 +729,7 @@ export function filterCommandItems<TItem extends CommandItem>(
  * explicit group priority and insertion order (or optionally sorting groups
  * by highest item score via `sortGroupsByScore: true`).
  */
-export function filterCommandGroups<TItem extends CommandItem>(
+export function filterCommandGroups<TItem extends CommandItemBase>(
   groups: readonly CommandGroup<TItem>[],
   query: string,
   options?: FilterCommandGroupsOptions,

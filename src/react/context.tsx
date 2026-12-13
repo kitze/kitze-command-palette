@@ -1,7 +1,13 @@
 import * as React from "react";
 
 import { detectPlatform } from "../core/platform";
-import type { CommandGroup, CommandPlatform } from "../core/types";
+import type {
+  CommandGroup,
+  CommandItem,
+  CommandItemBase,
+  CommandPlatform,
+  ExecutableCommandItem,
+} from "../core/types";
 
 export interface CommandPaletteContextValue {
   /** Whether the command palette is currently open. */
@@ -26,14 +32,25 @@ export interface CommandPaletteContextValue {
    * Dynamically register (or update by `group.id`) a command group.
    * Returns a cleanup function that unregisters that group registration.
    */
-  registerGroup: (group: CommandGroup) => () => void;
+  registerGroup: <TItem extends ExecutableCommandItem<TItem> = CommandItem>(
+    group: CommandGroup<TItem>,
+  ) => () => void;
   /** Explicitly unregister a dynamically registered group by its `id`. */
   unregisterGroup: (id: string) => void;
 }
 
-interface CommandPaletteRegistryActions {
-  registerGroup: (group: CommandGroup) => () => void;
+export interface ManagedGroupRegistration {
+  readonly update: (group: CommandGroup) => void;
+  readonly unregister: () => void;
+}
+
+export interface CommandPaletteRegistryActions {
+  registerGroup: <TItem extends ExecutableCommandItem<TItem> = CommandItem>(
+    group: CommandGroup<TItem>,
+  ) => () => void;
+  registerManagedGroup: (group: CommandGroup) => ManagedGroupRegistration;
   unregisterGroup: (id: string) => void;
+  setResetQueryOnCloseOverride: (value: boolean | undefined) => void;
 }
 
 export interface CommandPaletteProviderProps {
@@ -67,6 +84,143 @@ interface StoredGroupEntry {
   readonly group: CommandGroup;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function areStringArraysEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b || a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areShortcutsEqual(
+  a: CommandItemBase["shortcut"],
+  b: CommandItemBase["shortcut"],
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return areStringArraysEqual(a, b);
+  }
+  return false;
+}
+
+function areMetaValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  if (isPlainRecord(a) && isPlainRecord(b)) {
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) {
+      return false;
+    }
+    for (const key of keysA) {
+      if (!Object.hasOwn(b, key) || !Object.is(a[key], b[key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function areCommandItemsVisuallyEqual(
+  a: CommandItem,
+  b: CommandItem,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  return (
+    a.id === b.id &&
+    a.label === b.label &&
+    a.description === b.description &&
+    a.subtitle === b.subtitle &&
+    areStringArraysEqual(a.keywords, b.keywords) &&
+    areShortcutsEqual(a.shortcut, b.shortcut) &&
+    areStringArraysEqual(a.displayKeys, b.displayKeys) &&
+    a.displayShortcut === b.displayShortcut &&
+    a.href === b.href &&
+    a.external === b.external &&
+    Object.is(a.icon, b.icon) &&
+    a.badge === b.badge &&
+    a.disabled === b.disabled &&
+    a.forceMatch === b.forceMatch &&
+    a.score === b.score &&
+    a.keepOpen === b.keepOpen &&
+    Boolean(a.onSelect) === Boolean(b.onSelect) &&
+    areMetaValuesEqual(a.meta, b.meta)
+  );
+}
+
+function areCommandGroupsVisuallyEqual(
+  a: CommandGroup,
+  b: CommandGroup,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (
+    a.id !== b.id ||
+    a.heading !== b.heading ||
+    a.priority !== b.priority ||
+    a.hidden !== b.hidden ||
+    a.source !== b.source ||
+    a.items.length !== b.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.items.length; i++) {
+    if (!areCommandItemsVisuallyEqual(a.items[i]!, b.items[i]!)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function toCommandItem<TItem extends ExecutableCommandItem<TItem>>(
+  item: TItem,
+): CommandItem {
+  const { onSelect, meta, ...rest } = item;
+  return {
+    ...rest,
+    meta: isPlainRecord(meta) ? meta : undefined,
+    onSelect: onSelect ? () => onSelect(item) : undefined,
+  };
+}
+
+function toCommandGroup<TItem extends ExecutableCommandItem<TItem>>(
+  group: CommandGroup<TItem>,
+): CommandGroup {
+  return {
+    ...group,
+    items: group.items.map((item) => toCommandItem(item)),
+  };
+}
+
+function normalizeDynamicGroup(group: CommandGroup): CommandGroup {
+  return group.source === undefined ? { ...group, source: "dynamic" } : group;
+}
+
 /**
  * Shared provider managing command palette open state, search query, platform
  * detection, and dynamic command group registration across pages and features.
@@ -88,14 +242,20 @@ export function CommandPaletteProvider({
   const [registeredGroups, setRegisteredGroups] = React.useState<
     readonly CommandGroup[]
   >([]);
+  const [detectedPlatform, setDetectedPlatform] =
+    React.useState<CommandPlatform>("linux");
+
+  React.useEffect(() => {
+    if (platformProp !== undefined) {
+      return;
+    }
+    const next = detectPlatform();
+    setDetectedPlatform((prev) => (prev === next ? prev : next));
+  }, [platformProp]);
 
   const open = controlledOpen ?? uncontrolledOpen;
   const query = controlledQuery ?? uncontrolledQuery;
-
-  const resolvedPlatform = React.useMemo<CommandPlatform>(
-    () => platformProp ?? detectPlatform(),
-    [platformProp],
-  );
+  const resolvedPlatform: CommandPlatform = platformProp ?? detectedPlatform;
 
   const openRef = React.useRef(open);
   openRef.current = open;
@@ -115,6 +275,8 @@ export function CommandPaletteProvider({
   const resetQueryOnCloseRef = React.useRef(resetQueryOnClose);
   resetQueryOnCloseRef.current = resetQueryOnClose;
 
+  const paletteResetOverrideRef = React.useRef<boolean | undefined>(undefined);
+
   const setQuery = React.useCallback((nextQuery: string) => {
     if (controlledQueryRef.current === undefined) {
       setUncontrolledQuery(nextQuery);
@@ -122,19 +284,26 @@ export function CommandPaletteProvider({
     onQueryChangeRef.current?.(nextQuery);
   }, []);
 
-  const setOpen = React.useCallback(
-    (nextOpen: boolean) => {
-      if (controlledOpenRef.current === undefined) {
-        setUncontrolledOpen(nextOpen);
-      }
+  const setOpen = React.useCallback((nextOpen: boolean) => {
+    if (controlledOpenRef.current === undefined) {
       openRef.current = nextOpen;
-      onOpenChangeRef.current?.(nextOpen);
-      if (!nextOpen && resetQueryOnCloseRef.current) {
+      setUncontrolledOpen(nextOpen);
+    }
+    onOpenChangeRef.current?.(nextOpen);
+  }, []);
+
+  const prevOpenRef = React.useRef(open);
+  React.useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (wasOpen && !open) {
+      const shouldReset =
+        paletteResetOverrideRef.current ?? resetQueryOnCloseRef.current;
+      if (shouldReset) {
         setQuery("");
       }
-    },
-    [setQuery],
-  );
+    }
+  }, [open, setQuery]);
 
   const openPalette = React.useCallback(() => {
     setOpen(true);
@@ -158,25 +327,50 @@ export function CommandPaletteProvider({
     setRegisteredGroups(next);
   }, []);
 
-  const registerGroup = React.useCallback(
-    (group: CommandGroup): (() => void) => {
+  const registerManagedGroup = React.useCallback(
+    (initialGroup: CommandGroup): ManagedGroupRegistration => {
       tokenCounterRef.current += 1;
       const token = tokenCounterRef.current;
-      const normalizedGroup: CommandGroup =
-        group.source === undefined ? { ...group, source: "dynamic" } : group;
+      const groupId = initialGroup.id;
+      const normalizedInitial = normalizeDynamicGroup(initialGroup);
 
-      groupMapRef.current.set(group.id, { token, group: normalizedGroup });
+      groupMapRef.current.set(groupId, { token, group: normalizedInitial });
       syncGroups();
 
-      return () => {
-        const current = groupMapRef.current.get(group.id);
-        if (current && current.token === token) {
-          groupMapRef.current.delete(group.id);
+      return {
+        update: (nextGroup: CommandGroup) => {
+          const current = groupMapRef.current.get(groupId);
+          if (!current || current.token !== token) {
+            return;
+          }
+          const normalizedNext = normalizeDynamicGroup(nextGroup);
+          if (areCommandGroupsVisuallyEqual(current.group, normalizedNext)) {
+            groupMapRef.current.set(groupId, { token, group: normalizedNext });
+            return;
+          }
+          groupMapRef.current.set(groupId, { token, group: normalizedNext });
           syncGroups();
-        }
+        },
+        unregister: () => {
+          const current = groupMapRef.current.get(groupId);
+          if (current && current.token === token) {
+            groupMapRef.current.delete(groupId);
+            syncGroups();
+          }
+        },
       };
     },
     [syncGroups],
+  );
+
+  const registerGroup = React.useCallback(
+    <TItem extends ExecutableCommandItem<TItem> = CommandItem>(
+      group: CommandGroup<TItem>,
+    ): (() => void) => {
+      const registration = registerManagedGroup(toCommandGroup(group));
+      return registration.unregister;
+    },
+    [registerManagedGroup],
   );
 
   const unregisterGroup = React.useCallback(
@@ -188,9 +382,26 @@ export function CommandPaletteProvider({
     [syncGroups],
   );
 
+  const setResetQueryOnCloseOverride = React.useCallback(
+    (value: boolean | undefined) => {
+      paletteResetOverrideRef.current = value;
+    },
+    [],
+  );
+
   const registryActions = React.useMemo<CommandPaletteRegistryActions>(
-    () => ({ registerGroup, unregisterGroup }),
-    [registerGroup, unregisterGroup],
+    () => ({
+      registerGroup,
+      registerManagedGroup,
+      unregisterGroup,
+      setResetQueryOnCloseOverride,
+    }),
+    [
+      registerGroup,
+      registerManagedGroup,
+      unregisterGroup,
+      setResetQueryOnCloseOverride,
+    ],
   );
 
   const value = React.useMemo<CommandPaletteContextValue>(
@@ -232,6 +443,13 @@ export function CommandPaletteProvider({
 }
 
 /**
+ * Internal hook for `CommandPalette` to coordinate provider behavior.
+ */
+export function useCommandPaletteRegistryActions(): CommandPaletteRegistryActions | null {
+  return React.useContext(CommandPaletteRegistryActionsContext);
+}
+
+/**
  * Returns the nearest `CommandPaletteContextValue` or `null` when used
  * outside `<CommandPaletteProvider>`.
  */
@@ -256,18 +474,124 @@ export function useCommandPalette(): CommandPaletteContextValue {
   return ctx;
 }
 
+function wrapGroupWithLatestCallbacks<TItem extends ExecutableCommandItem<TItem>>(
+  group: CommandGroup<TItem>,
+  latestGroupRef: React.RefObject<CommandGroup<TItem> | null | undefined>,
+): CommandGroup {
+  return {
+    ...group,
+    items: group.items.map((item, itemIndex) => {
+      const { onSelect, meta, ...rest } = item;
+      return {
+        ...rest,
+        meta: isPlainRecord(meta) ? meta : undefined,
+        onSelect: onSelect
+          ? () => {
+              const latestGroup = latestGroupRef.current;
+              const byIndex = latestGroup?.items[itemIndex];
+              const latestItem =
+                byIndex && byIndex.id === item.id
+                  ? byIndex
+                  : latestGroup?.items.find((entry) => entry.id === item.id) ??
+                    item;
+              return latestItem.onSelect?.(latestItem);
+            }
+          : undefined,
+      };
+    }),
+  };
+}
+
 /**
  * Declarative hook that registers a `CommandGroup` with the nearest
  * `<CommandPaletteProvider>` while mounted and unregisters it on unmount.
- * Pass `null` or `undefined` to temporarily omit the group.
+ * Pass `null` or `undefined` to temporarily omit the group, or pass a factory
+ * function with an explicit dependency list.
  */
-export function useCommandGroup(group: CommandGroup | null | undefined): void {
+export function useCommandGroup<
+  TItem extends ExecutableCommandItem<TItem> = CommandItem,
+>(group: CommandGroup<TItem> | null | undefined): void;
+export function useCommandGroup<
+  TItem extends ExecutableCommandItem<TItem> = CommandItem,
+>(
+  factory: () => CommandGroup<TItem> | null | undefined,
+  deps: React.DependencyList,
+): void;
+export function useCommandGroup<
+  TItem extends ExecutableCommandItem<TItem> = CommandItem,
+>(
+  groupOrFactory:
+    | CommandGroup<TItem>
+    | null
+    | undefined
+    | (() => CommandGroup<TItem> | null | undefined),
+  deps?: React.DependencyList,
+): void {
   const actions = React.useContext(CommandPaletteRegistryActionsContext);
 
+  const factoryMemoRef = React.useRef<{
+    deps: readonly unknown[];
+    value: CommandGroup<TItem> | null | undefined;
+  } | null>(null);
+
+  let resolvedGroup: CommandGroup<TItem> | null | undefined;
+  if (typeof groupOrFactory === "function") {
+    const nextDeps = deps ?? [];
+    const prev = factoryMemoRef.current;
+    const sameDeps =
+      prev !== null &&
+      prev.deps.length === nextDeps.length &&
+      prev.deps.every((dep, idx) => Object.is(dep, nextDeps[idx]));
+    if (sameDeps) {
+      resolvedGroup = prev.value;
+    } else {
+      resolvedGroup = groupOrFactory();
+      factoryMemoRef.current = {
+        deps: [...nextDeps],
+        value: resolvedGroup,
+      };
+    }
+  } else {
+    factoryMemoRef.current = null;
+    resolvedGroup = groupOrFactory;
+  }
+
+  const latestGroupRef = React.useRef<CommandGroup<TItem> | null | undefined>(
+    resolvedGroup,
+  );
+  latestGroupRef.current = resolvedGroup;
+
+  const registrationRef = React.useRef<ManagedGroupRegistration | null>(null);
+  const groupId = resolvedGroup?.id ?? null;
+
+  // Register / unregister strictly on mount, unmount, actions change, or group ID change
   React.useEffect(() => {
-    if (!actions || !group) {
+    if (!actions || groupId === null || !latestGroupRef.current) {
+      registrationRef.current = null;
       return;
     }
-    return actions.registerGroup(group);
-  }, [actions, group]);
+
+    const wrapped = wrapGroupWithLatestCallbacks(
+      latestGroupRef.current,
+      latestGroupRef,
+    );
+    const registration = actions.registerManagedGroup(wrapped);
+    registrationRef.current = registration;
+
+    return () => {
+      registration.unregister();
+      if (registrationRef.current === registration) {
+        registrationRef.current = null;
+      }
+    };
+  }, [actions, groupId]);
+
+  // Sync content updates in place without re-registering or altering insertion order
+  React.useEffect(() => {
+    if (!registrationRef.current || !resolvedGroup) {
+      return;
+    }
+    const wrapped = wrapGroupWithLatestCallbacks(resolvedGroup, latestGroupRef);
+    registrationRef.current.update(wrapped);
+  }, [resolvedGroup]);
 }

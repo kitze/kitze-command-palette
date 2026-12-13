@@ -296,3 +296,105 @@ describe("filterCommandGroups", () => {
     expect(result[0]?.maxScore).toBe(0);
   });
 });
+
+describe("Unicode case mapping, fuzzy alignment performance, and generic metadata", () => {
+  it("maps highlight indices back to valid UTF-16 offsets when toLowerCase changes string length", () => {
+    const assertBounds = (
+      text: string,
+      indices: readonly (readonly [number, number])[] | undefined,
+    ) => {
+      expect(indices).toBeDefined();
+      for (const [start, end] of indices!) {
+        expect(start).toBeGreaterThanOrEqual(0);
+        expect(start).toBeLessThan(end);
+        expect(end).toBeLessThanOrEqual(text.length);
+      }
+    };
+
+    const dottedSub = scoreTextMatch("İx", "x");
+    expect(dottedSub.indices).toEqual([[1, 2]]);
+    assertBounds("İx", dottedSub.indices);
+
+    const dottedPrefix = scoreTextMatch("İx", "i");
+    expect(dottedPrefix.indices).toEqual([[0, 1]]);
+    assertBounds("İx", dottedPrefix.indices);
+
+    const dottedWord = scoreTextMatch("İ x", "x");
+    expect(dottedWord.score).toBeGreaterThanOrEqual(0.84);
+    expect(dottedWord.indices).toEqual([[2, 3]]);
+    assertBounds("İ x", dottedWord.indices);
+
+    const dottedFuzzy = scoreTextMatch("İ alpha beta", "ab");
+    expect(dottedFuzzy.score).toBeGreaterThan(0);
+    assertBounds("İ alpha beta", dottedFuzzy.indices);
+    expect(dottedFuzzy.indices).toEqual([
+      [2, 3],
+      [8, 9],
+    ]);
+
+    const combining = scoreTextMatch("e\u0301clair İx", "x");
+    expect(combining.indices).toEqual([[9, 10]]);
+    assertBounds("e\u0301clair İx", combining.indices);
+
+    const supplementary = scoreTextMatch("İ😀 Settings", "settings");
+    expect(supplementary.indices).toEqual([[4, 12]]);
+    assertBounds("İ😀 Settings", supplementary.indices);
+  });
+
+  it("computes identical fuzzy scores across long gaps efficiently in O(m*n)", () => {
+    const text =
+      "alpha " + "x".repeat(30) + " beta " + "y".repeat(30) + " gamma delta";
+    const match = scoreTextMatch(text, "abgd");
+    expect(match.score).toBeGreaterThan(0.15);
+    expect(match.indices).toBeDefined();
+    expect(match.indices![0]).toEqual([0, 1]);
+
+    // Realistic large collection with long descriptions should filter swiftly
+    const items: CommandItem[] = Array.from({ length: 400 }, (_, i) => ({
+      id: `cmd-${i}`,
+      label: `Workspace Command Number ${i}`,
+      description:
+        "Configure deployment pipeline notifications and audit logs for workspace ".repeat(
+          4,
+        ) + i,
+    }));
+
+    const start = performance.now();
+    const results = filterCommandItems(items, "cdpnalfw");
+    const elapsed = performance.now() - start;
+    expect(results.length).toBeGreaterThan(0);
+    expect(elapsed).toBeLessThan(1500);
+  });
+
+  it("preserves specialized CommandItem<TMeta> types through filter helpers under strict TypeScript", () => {
+    type DocumentItem = CommandItem<{ readonly documentId: string }>;
+
+    const selectedIds: string[] = [];
+    const item: DocumentItem = {
+      id: "open",
+      label: "Open Document",
+      meta: { documentId: "doc-123" },
+      onSelect: (entry) => {
+        if (entry.meta) {
+          selectedIds.push(entry.meta.documentId.toUpperCase());
+        }
+      },
+    };
+
+    const scored = scoreCommandItem(item, "open");
+    expect(scored?.item.meta?.documentId).toBe("doc-123");
+
+    const filteredItems = filterCommandItems([item], "open");
+    expect(filteredItems[0]?.item.meta?.documentId).toBe("doc-123");
+    filteredItems[0]?.item.onSelect?.(filteredItems[0].item);
+    expect(selectedIds).toEqual(["DOC-123"]);
+
+    const group: CommandGroup<DocumentItem> = {
+      id: "docs",
+      heading: "Documents",
+      items: [item],
+    };
+    const filteredGroups = filterCommandGroups([group], "open");
+    expect(filteredGroups[0]?.items[0]?.item.meta?.documentId).toBe("doc-123");
+  });
+});

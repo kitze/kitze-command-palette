@@ -1,6 +1,6 @@
 {
   "name": "@kitze/command-palette",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency accessible React 19 command palette with fuzzy filtering, async search, dynamic group registration, and @kitze/hotkeys adapter",
   "type": "module",
   "sideEffects": false,

@@ -10,17 +10,23 @@ import {
 } from "../core/shortcut";
 import type {
   AsyncSearchFn,
+  AsyncSearchResult,
   CommandGroup,
   CommandItem,
+  CommandItemBase,
   CommandMatchField,
   CommandPlatform,
   CommandShortcut,
   CommandShortcutDisplayStyle,
+  ExecutableCommandItem,
   FilterCommandGroupsOptions,
   FilteredCommandGroup,
   ScoredCommandItem,
 } from "../core/types";
-import { useOptionalCommandPalette } from "./context";
+import {
+  useCommandPaletteRegistryActions,
+  useOptionalCommandPalette,
+} from "./context";
 import {
   cx,
   getFocusableElements,
@@ -81,9 +87,11 @@ export interface CommandPaletteStyles {
   footer?: React.CSSProperties;
 }
 
-export interface CommandPaletteRenderItemContext {
-  readonly item: CommandItem;
-  readonly group: FilteredCommandGroup;
+export interface CommandPaletteRenderItemContext<
+  TItem extends CommandItemBase = CommandItem,
+> {
+  readonly item: TItem;
+  readonly group: FilteredCommandGroup<TItem>;
   readonly score: number;
   readonly matchedField: CommandMatchField;
   readonly matchIndices?: readonly (readonly [number, number])[];
@@ -110,16 +118,20 @@ export interface CommandPaletteRenderErrorContext {
   readonly retry: () => void;
 }
 
-export interface CommandPaletteRenderFooterContext {
+export interface CommandPaletteRenderFooterContext<
+  TItem extends CommandItemBase = CommandItem,
+> {
   readonly query: string;
   readonly totalItems: number;
-  readonly activeItem: CommandItem | null;
+  readonly activeItem: TItem | null;
   readonly close: () => void;
 }
 
 export type CommandPaletteEscapeBehavior = "close" | "clear-then-close";
 
-export interface CommandPaletteProps {
+export interface CommandPaletteProps<
+  TItem extends ExecutableCommandItem<TItem> = CommandItem,
+> {
   /** Controlled open state. Falls back to `<CommandPaletteProvider>` or internal state. */
   open?: boolean;
   /** Initial open state when used standalone and uncontrolled. @default false */
@@ -133,9 +145,9 @@ export interface CommandPaletteProps {
   /** Clear the query when the palette closes. @default true */
   resetQueryOnClose?: boolean;
   /** Static command groups to display. */
-  groups?: readonly CommandGroup[];
+  groups?: readonly CommandGroup<TItem>[];
   /** Convenience flat list of items wrapped into a single group. */
-  items?: readonly CommandItem[];
+  items?: readonly TItem[];
   /** Group heading used when `items` shorthand is provided. @default "Commands" */
   defaultGroupHeading?: string;
   /** Merge dynamic groups registered in `<CommandPaletteProvider>`. @default true */
@@ -143,9 +155,11 @@ export interface CommandPaletteProps {
   /** Options forwarded to `filterCommandGroups`. */
   filterOptions?: FilterCommandGroupsOptions;
   /** Router-agnostic navigation callback invoked for items with `href` and no `onSelect`. */
-  onNavigate?: (href: string, item: CommandItem) => void;
-  /** Optional observer invoked after any item is executed. */
-  onSelectItem?: (item: CommandItem) => void;
+  onNavigate?: (href: string, item: TItem) => void;
+  /** Optional observer invoked after an item executes successfully. */
+  onSelectItem?: (item: TItem) => void;
+  /** Optional error handler invoked when a command's `onSelect` (or `onNavigate`) throws or rejects. */
+  onCommandError?: (error: unknown, item: TItem) => void;
   /** Enable the global keyboard shortcut listener (default `Cmd+K` / `Ctrl+K`). @default true */
   enableGlobalShortcut?: boolean;
   /**
@@ -179,7 +193,12 @@ export interface CommandPaletteProps {
    * Debounced asynchronous search function receiving `(query, AbortSignal)`.
    * Return either `CommandGroup[]` or flat `CommandItem[]`.
    */
-  asyncSearch?: AsyncSearchFn;
+  asyncSearch?: AsyncSearchFn<TItem>;
+  /**
+   * Semantic identity key for `asyncSearch` (e.g. active workspace ID or backend key).
+   * Changing this key aborts pending requests, clears stale results, and re-runs the search.
+   */
+  asyncSearchKey?: unknown;
   /** Debounce delay in milliseconds before calling `asyncSearch`. @default 180 */
   debounceMs?: number;
   /** Minimum trimmed query length required to trigger `asyncSearch`. @default 2 */
@@ -221,7 +240,9 @@ export interface CommandPaletteProps {
   /** Fine-grained inline style overrides per slot. */
   styles?: CommandPaletteStyles;
   /** Custom item body renderer. */
-  renderItem?: (context: CommandPaletteRenderItemContext) => React.ReactNode;
+  renderItem?: (
+    context: CommandPaletteRenderItemContext<TItem>,
+  ) => React.ReactNode;
   /** Custom empty state renderer. */
   renderEmpty?: (context: CommandPaletteRenderEmptyContext) => React.ReactNode;
   /** Custom loading state renderer. */
@@ -232,19 +253,34 @@ export interface CommandPaletteProps {
   renderError?: (context: CommandPaletteRenderErrorContext) => React.ReactNode;
   /** Optional footer slot rendered at the bottom of the dialog. */
   renderFooter?: (
-    context: CommandPaletteRenderFooterContext,
+    context: CommandPaletteRenderFooterContext<TItem>,
   ) => React.ReactNode;
 }
 
-interface FlatOptionEntry {
+interface FlatOptionEntry<TItem extends CommandItemBase> {
   readonly optionId: string;
-  readonly group: FilteredCommandGroup;
-  readonly scored: ScoredCommandItem;
+  readonly group: FilteredCommandGroup<TItem>;
+  readonly scored: ScoredCommandItem<TItem>;
+}
+
+interface ActiveOptionKey {
+  readonly groupId: string;
+  readonly itemId: string;
 }
 
 type AsyncStatus = "idle" | "debouncing" | "loading" | "success" | "error";
 
-const DEFAULT_STYLES: Readonly<Record<keyof CommandPaletteStyles, React.CSSProperties>> = {
+interface AsyncSearchState<TItem extends CommandItemBase> {
+  readonly status: AsyncStatus;
+  readonly query: string;
+  readonly searchKey: unknown;
+  readonly groups: readonly CommandGroup<TItem>[];
+  readonly error: unknown;
+}
+
+const DEFAULT_STYLES: Readonly<
+  Record<keyof CommandPaletteStyles, React.CSSProperties>
+> = {
   overlay: {
     position: "fixed",
     inset: 0,
@@ -424,7 +460,9 @@ const DEFAULT_STYLES: Readonly<Record<keyof CommandPaletteStyles, React.CSSPrope
   },
 };
 
-function findFirstEnabledIndex(list: readonly FlatOptionEntry[]): number {
+function findFirstEnabledIndex<TItem extends CommandItemBase>(
+  list: readonly FlatOptionEntry<TItem>[],
+): number {
   for (let i = 0; i < list.length; i++) {
     if (!list[i]!.scored.item.disabled) {
       return i;
@@ -433,7 +471,9 @@ function findFirstEnabledIndex(list: readonly FlatOptionEntry[]): number {
   return -1;
 }
 
-function findLastEnabledIndex(list: readonly FlatOptionEntry[]): number {
+function findLastEnabledIndex<TItem extends CommandItemBase>(
+  list: readonly FlatOptionEntry<TItem>[],
+): number {
   for (let i = list.length - 1; i >= 0; i--) {
     if (!list[i]!.scored.item.disabled) {
       return i;
@@ -442,8 +482,8 @@ function findLastEnabledIndex(list: readonly FlatOptionEntry[]): number {
   return -1;
 }
 
-function findNextEnabledIndex(
-  list: readonly FlatOptionEntry[],
+function findNextEnabledIndex<TItem extends CommandItemBase>(
+  list: readonly FlatOptionEntry<TItem>[],
   currentIndex: number,
   delta: 1 | -1,
 ): number {
@@ -452,7 +492,7 @@ function findNextEnabledIndex(
     return -1;
   }
 
-  let start = currentIndex;
+  const start = currentIndex;
   if (start < 0 || start >= len) {
     return delta === 1
       ? findFirstEnabledIndex(list)
@@ -469,19 +509,29 @@ function findNextEnabledIndex(
   return -1;
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
 /**
  * Accessible, framework-agnostic React 19 command palette dialog supporting
  * fuzzy/keyword filtering, global `Cmd+K` / `Ctrl+K` toggle, full keyboard
  * navigation, focus trap & restoration, dynamic group registration, and
  * debounced `AbortSignal`-backed async search.
  */
-export function CommandPalette({
+export function CommandPalette<
+  TItem extends ExecutableCommandItem<TItem> = CommandItem,
+>({
   open: openProp,
   defaultOpen = false,
   onOpenChange,
   query: queryProp,
   onQueryChange,
-  resetQueryOnClose = true,
+  resetQueryOnClose: resetQueryOnCloseProp,
   groups: groupsProp,
   items: itemsProp,
   defaultGroupHeading = "Commands",
@@ -489,6 +539,7 @@ export function CommandPalette({
   filterOptions,
   onNavigate,
   onSelectItem,
+  onCommandError,
   enableGlobalShortcut = true,
   shortcut = "mod+k",
   allowInInputs = false,
@@ -498,6 +549,7 @@ export function CommandPalette({
   closeOnBackdropClick = true,
   closeOnSelect = true,
   asyncSearch,
+  asyncSearchKey,
   debounceMs = 180,
   minQueryLength = 2,
   asyncGroupId = "async-search",
@@ -523,10 +575,27 @@ export function CommandPalette({
   renderLoading,
   renderError,
   renderFooter,
-}: CommandPaletteProps): React.ReactElement | null {
+}: CommandPaletteProps<TItem>): React.ReactElement | null {
   const provider = useOptionalCommandPalette();
+  const registryActions = useCommandPaletteRegistryActions();
   const baseId = React.useId();
   const listboxId = `${baseId}-listbox`;
+
+  const [mounted, setMounted] = React.useState(false);
+  const [detectedPlatform, setDetectedPlatform] =
+    React.useState<CommandPlatform>("linux");
+
+  React.useEffect(() => {
+    setMounted(true);
+  }, []);
+
+  React.useEffect(() => {
+    if (platformProp !== undefined || provider?.platform !== undefined) {
+      return;
+    }
+    const next = detectPlatform();
+    setDetectedPlatform((prev) => (prev === next ? prev : next));
+  }, [platformProp, provider?.platform]);
 
   const [localOpen, setLocalOpen] = React.useState(defaultOpen);
   const [localQuery, setLocalQuery] = React.useState("");
@@ -535,10 +604,14 @@ export function CommandPalette({
   const query = queryProp ?? provider?.query ?? localQuery;
   const trimmedQuery = query.trim();
 
-  const resolvedPlatform = React.useMemo<CommandPlatform>(
-    () => platformProp ?? provider?.platform ?? detectPlatform(),
-    [platformProp, provider?.platform],
-  );
+  const resolvedPlatform: CommandPlatform =
+    platformProp ?? provider?.platform ?? detectedPlatform;
+
+  const isPortalMode = Boolean(portal);
+  const isRendered = isOpen && (!isPortalMode || mounted);
+
+  const onQueryChangeRef = React.useRef(onQueryChange);
+  onQueryChangeRef.current = onQueryChange;
 
   const setQueryValue = React.useCallback(
     (next: string) => {
@@ -549,9 +622,9 @@ export function CommandPalette({
           setLocalQuery(next);
         }
       }
-      onQueryChange?.(next);
+      onQueryChangeRef.current?.(next);
     },
-    [queryProp, provider, onQueryChange],
+    [queryProp, provider],
   );
 
   const setOpenValue = React.useCallback(
@@ -564,18 +637,65 @@ export function CommandPalette({
         }
       }
       onOpenChange?.(next);
-      if (!next && resetQueryOnClose && (openProp !== undefined || !provider)) {
-        setQueryValue("");
-      }
     },
-    [openProp, provider, onOpenChange, resetQueryOnClose, setQueryValue],
+    [openProp, provider, onOpenChange],
   );
+
+  const providerOwnsOpenAndQuery =
+    provider !== null && openProp === undefined && queryProp === undefined;
+
+  // Coordinate explicit resetQueryOnClose override with CommandPaletteProvider
+  React.useEffect(() => {
+    if (!registryActions || !providerOwnsOpenAndQuery) {
+      return;
+    }
+    registryActions.setResetQueryOnCloseOverride(resetQueryOnCloseProp);
+    return () => {
+      registryActions.setResetQueryOnCloseOverride(undefined);
+    };
+  }, [registryActions, providerOwnsOpenAndQuery, resetQueryOnCloseProp]);
+
+  // Reset query on an actual committed open -> closed transition
+  const prevOpenForResetRef = React.useRef(isOpen);
+  React.useEffect(() => {
+    const wasOpen = prevOpenForResetRef.current;
+    prevOpenForResetRef.current = isOpen;
+    if (!wasOpen || isOpen) {
+      return;
+    }
+    const shouldReset = resetQueryOnCloseProp ?? true;
+    if (!shouldReset) {
+      return;
+    }
+    if (providerOwnsOpenAndQuery) {
+      // Provider owns resetting its own query; only notify CommandPalette's own onQueryChange if provided.
+      onQueryChangeRef.current?.("");
+    } else {
+      setQueryValue("");
+    }
+  }, [isOpen, resetQueryOnCloseProp, providerOwnsOpenAndQuery, setQueryValue]);
 
   const dialogRef = React.useRef<HTMLDivElement>(null);
   const inputRef = React.useRef<HTMLInputElement>(null);
   const optionRefs = React.useRef<Map<string, HTMLElement>>(new Map());
   const previousActiveElementRef = React.useRef<HTMLElement | null>(null);
   const wasOpenRef = React.useRef(false);
+
+  const restoreFocus = React.useCallback(() => {
+    wasOpenRef.current = false;
+    const prev = previousActiveElementRef.current;
+    previousActiveElementRef.current = null;
+    if (prev && prev.isConnected && typeof document !== "undefined") {
+      const currentActive = document.activeElement;
+      if (
+        !currentActive ||
+        currentActive === document.body ||
+        dialogRef.current?.contains(currentActive)
+      ) {
+        prev.focus();
+      }
+    }
+  }, []);
 
   // Refs for stable global shortcut listener
   const shortcutStateRef = React.useRef({
@@ -599,6 +719,10 @@ export function CommandPalette({
     }
 
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) {
+        return;
+      }
+
       const state = shortcutStateRef.current;
       if (
         !matchesShortcutEvent(event, state.shortcut, {
@@ -620,6 +744,10 @@ export function CommandPalette({
       }
 
       event.preventDefault();
+      if (event.repeat) {
+        return;
+      }
+
       state.setOpenValue(!state.isOpen);
     };
 
@@ -629,9 +757,9 @@ export function CommandPalette({
     };
   }, [enableGlobalShortcut]);
 
-  // Focus input on open and restore focus to trigger element on close
+  // Focus input when dialog renders open, and restore focus to trigger on close
   React.useEffect(() => {
-    if (isOpen && !wasOpenRef.current) {
+    if (isRendered && !wasOpenRef.current) {
       wasOpenRef.current = true;
       if (typeof document !== "undefined") {
         const active = document.activeElement;
@@ -642,29 +770,28 @@ export function CommandPalette({
             : null;
       }
       inputRef.current?.focus();
-    } else if (!isOpen && wasOpenRef.current) {
-      wasOpenRef.current = false;
-      const prev = previousActiveElementRef.current;
-      previousActiveElementRef.current = null;
-      if (prev && prev.isConnected && typeof document !== "undefined") {
-        const currentActive = document.activeElement;
-        if (
-          !currentActive ||
-          currentActive === document.body ||
-          dialogRef.current?.contains(currentActive)
-        ) {
-          prev.focus();
-        }
-      }
+    } else if (!isRendered && wasOpenRef.current) {
+      restoreFocus();
     }
-  }, [isOpen]);
+  }, [isRendered, restoreFocus]);
 
-  // Async search state & stale-request cancellation
-  const [asyncGroups, setAsyncGroups] = React.useState<readonly CommandGroup[]>(
-    [],
-  );
-  const [asyncStatus, setAsyncStatus] = React.useState<AsyncStatus>("idle");
-  const [asyncError, setAsyncError] = React.useState<unknown>(null);
+  // Also restore focus if the palette is unmounted directly while open
+  React.useEffect(() => {
+    return () => {
+      if (wasOpenRef.current) {
+        restoreFocus();
+      }
+    };
+  }, [restoreFocus]);
+
+  // Async search state & stale-request cancellation (query + key scoped)
+  const [asyncState, setAsyncState] = React.useState<AsyncSearchState<TItem>>({
+    status: "idle",
+    query: "",
+    searchKey: asyncSearchKey,
+    groups: [],
+    error: null,
+  });
   const [retryNonce, setRetryNonce] = React.useState(0);
 
   const asyncSearchRef = React.useRef(asyncSearch);
@@ -694,15 +821,24 @@ export function CommandPalette({
 
     if (!isOpen || !hasAsyncSearch || trimmedQuery.length < minQueryLength) {
       requestSeqRef.current += 1;
-      setAsyncGroups([]);
-      setAsyncError(null);
-      setAsyncStatus("idle");
+      setAsyncState({
+        status: "idle",
+        query: trimmedQuery,
+        searchKey: asyncSearchKey,
+        groups: [],
+        error: null,
+      });
       return;
     }
 
     const seq = ++requestSeqRef.current;
-    setAsyncError(null);
-    setAsyncStatus("debouncing");
+    setAsyncState({
+      status: "debouncing",
+      query: trimmedQuery,
+      searchKey: asyncSearchKey,
+      groups: [],
+      error: null,
+    });
 
     const runSearch = () => {
       const searchFn = asyncSearchRef.current;
@@ -712,35 +848,67 @@ export function CommandPalette({
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
-      setAsyncStatus("loading");
+      setAsyncState({
+        status: "loading",
+        query: trimmedQuery,
+        searchKey: asyncSearchKey,
+        groups: [],
+        error: null,
+      });
 
-      Promise.resolve(searchFn(trimmedQuery, controller.signal))
+      let searchPromise: Promise<AsyncSearchResult<TItem>>;
+      try {
+        searchPromise = Promise.resolve(
+          searchFn(trimmedQuery, controller.signal),
+        );
+      } catch (syncError: unknown) {
+        searchPromise = Promise.reject(syncError);
+      }
+
+      searchPromise
         .then((result) => {
           if (controller.signal.aborted || seq !== requestSeqRef.current) {
             return;
           }
           const cfg = asyncConfigRef.current;
-          const normalized = normalizeAsyncSearchResult(result, {
+          const normalized = normalizeAsyncSearchResult<TItem>(result, {
             groupId: cfg.asyncGroupId,
             heading: cfg.asyncGroupHeading,
             priority: cfg.asyncGroupPriority,
           });
-          setAsyncGroups(normalized);
-          setAsyncStatus("success");
+          setAsyncState({
+            status: "success",
+            query: trimmedQuery,
+            searchKey: asyncSearchKey,
+            groups: normalized,
+            error: null,
+          });
         })
         .catch((error: unknown) => {
-          if (
-            controller.signal.aborted ||
-            seq !== requestSeqRef.current ||
-            (typeof error === "object" &&
-              error !== null &&
-              (error as { name?: string }).name === "AbortError")
-          ) {
+          if (controller.signal.aborted || seq !== requestSeqRef.current) {
             return;
           }
-          setAsyncGroups([]);
-          setAsyncError(error);
-          setAsyncStatus("error");
+          if (
+            typeof error === "object" &&
+            error !== null &&
+            (error as { name?: string }).name === "AbortError"
+          ) {
+            setAsyncState({
+              status: "idle",
+              query: trimmedQuery,
+              searchKey: asyncSearchKey,
+              groups: [],
+              error: null,
+            });
+            return;
+          }
+          setAsyncState({
+            status: "error",
+            query: trimmedQuery,
+            searchKey: asyncSearchKey,
+            groups: [],
+            error,
+          });
           onAsyncSearchErrorRef.current?.(error, trimmedQuery);
         });
     };
@@ -765,6 +933,7 @@ export function CommandPalette({
   }, [
     isOpen,
     hasAsyncSearch,
+    asyncSearchKey,
     trimmedQuery,
     minQueryLength,
     debounceMs,
@@ -772,12 +941,31 @@ export function CommandPalette({
   ]);
 
   const retryAsyncSearch = React.useCallback(() => {
+    inputRef.current?.focus();
     setRetryNonce((n) => n + 1);
   }, []);
 
+  const asyncEligible =
+    isOpen && hasAsyncSearch && trimmedQuery.length >= minQueryLength;
+  const asyncMatchesCurrent =
+    asyncEligible &&
+    asyncState.query === trimmedQuery &&
+    Object.is(asyncState.searchKey, asyncSearchKey);
+
+  const effectiveAsyncStatus: AsyncStatus = !asyncEligible
+    ? "idle"
+    : asyncMatchesCurrent
+      ? asyncState.status
+      : "debouncing";
+
+  const activeAsyncGroups: readonly CommandGroup<TItem>[] =
+    asyncMatchesCurrent && asyncState.status === "success"
+      ? asyncState.groups
+      : [];
+
   // Combine static, shorthand items, dynamically registered, and async groups
-  const combinedGroups = React.useMemo<readonly CommandGroup[]>(() => {
-    const localGroups: CommandGroup[] = [];
+  const combinedGroups = React.useMemo<readonly CommandGroup<TItem>[]>(() => {
+    const localGroups: CommandGroup<TItem>[] = [];
 
     if (groupsProp && groupsProp.length > 0) {
       localGroups.push(...groupsProp);
@@ -793,23 +981,25 @@ export function CommandPalette({
     }
 
     if (includeRegisteredGroups && provider?.registeredGroups.length) {
-      localGroups.push(...provider.registeredGroups);
+      localGroups.push(
+        ...(provider.registeredGroups as unknown as readonly CommandGroup<TItem>[]),
+      );
     }
 
-    if (asyncGroups.length === 0) {
+    if (activeAsyncGroups.length === 0) {
       return localGroups;
     }
 
     return asyncPosition === "before"
-      ? [...asyncGroups, ...localGroups]
-      : [...localGroups, ...asyncGroups];
+      ? [...activeAsyncGroups, ...localGroups]
+      : [...localGroups, ...activeAsyncGroups];
   }, [
     groupsProp,
     itemsProp,
     defaultGroupHeading,
     includeRegisteredGroups,
     provider?.registeredGroups,
-    asyncGroups,
+    activeAsyncGroups,
     asyncPosition,
   ]);
 
@@ -818,8 +1008,8 @@ export function CommandPalette({
     [combinedGroups, query, filterOptions],
   );
 
-  const flatOptions = React.useMemo<readonly FlatOptionEntry[]>(() => {
-    const list: FlatOptionEntry[] = [];
+  const flatOptions = React.useMemo<readonly FlatOptionEntry<TItem>[]>(() => {
+    const list: FlatOptionEntry<TItem>[] = [];
     let counter = 0;
     for (const group of filteredGroups) {
       for (const scored of group.items) {
@@ -836,7 +1026,7 @@ export function CommandPalette({
 
   const [activeIndex, setActiveIndex] = React.useState<number>(-1);
   const lastQueryRef = React.useRef(query);
-  const activeKeyRef = React.useRef<string | null>(null);
+  const activeKeyRef = React.useRef<ActiveOptionKey | null>(null);
 
   // Sync active option index when open state, query, or filtered options change
   React.useEffect(() => {
@@ -849,11 +1039,13 @@ export function CommandPalette({
     const queryChanged = lastQueryRef.current !== query;
     lastQueryRef.current = query;
 
-    if (!queryChanged && activeKeyRef.current) {
+    const currentKey = activeKeyRef.current;
+    if (!queryChanged && currentKey) {
       const preservedIndex = flatOptions.findIndex(
         (entry) =>
-          `${entry.group.id}::${entry.scored.item.id}` ===
-            activeKeyRef.current && !entry.scored.item.disabled,
+          entry.group.id === currentKey.groupId &&
+          entry.scored.item.id === currentKey.itemId &&
+          !entry.scored.item.disabled,
       );
       if (preservedIndex !== -1) {
         setActiveIndex(preservedIndex);
@@ -865,7 +1057,10 @@ export function CommandPalette({
     setActiveIndex(firstEnabled);
     activeKeyRef.current =
       firstEnabled !== -1
-        ? `${flatOptions[firstEnabled]!.group.id}::${flatOptions[firstEnabled]!.scored.item.id}`
+        ? {
+            groupId: flatOptions[firstEnabled]!.group.id,
+            itemId: flatOptions[firstEnabled]!.scored.item.id,
+          }
         : null;
   }, [isOpen, query, flatOptions]);
 
@@ -876,19 +1071,22 @@ export function CommandPalette({
 
   // Scroll active option into view safely (jsdom-compatible)
   React.useEffect(() => {
-    if (!isOpen || !activeEntry) {
+    if (!isRendered || !activeEntry) {
       return;
     }
     const el = optionRefs.current.get(activeEntry.optionId);
     safeScrollIntoView(el);
-  }, [isOpen, activeEntry]);
+  }, [isRendered, activeEntry]);
 
   const setActiveByIndex = React.useCallback(
     (nextIndex: number) => {
       setActiveIndex(nextIndex);
       if (nextIndex >= 0 && nextIndex < flatOptions.length) {
         const entry = flatOptions[nextIndex]!;
-        activeKeyRef.current = `${entry.group.id}::${entry.scored.item.id}`;
+        activeKeyRef.current = {
+          groupId: entry.group.id,
+          itemId: entry.scored.item.id,
+        };
       } else {
         activeKeyRef.current = null;
       }
@@ -897,7 +1095,7 @@ export function CommandPalette({
   );
 
   const executeItem = React.useCallback(
-    (item: CommandItem) => {
+    (item: TItem) => {
       if (item.disabled) {
         return;
       }
@@ -907,65 +1105,54 @@ export function CommandPalette({
         setOpenValue(false);
       }
 
+      const handleError = (error: unknown) => {
+        onCommandError?.(error, item);
+      };
+
       if (item.onSelect) {
-        void item.onSelect(item);
-      } else if (item.href) {
-        if (onNavigate) {
-          onNavigate(item.href, item);
-        } else if (item.external && typeof window !== "undefined") {
-          window.open(item.href, "_blank", "noopener,noreferrer");
+        try {
+          const result = item.onSelect(item);
+          if (isPromiseLike(result)) {
+            void Promise.resolve(result).then(
+              () => {
+                onSelectItem?.(item);
+              },
+              handleError,
+            );
+            return;
+          }
+        } catch (error: unknown) {
+          handleError(error);
+          return;
+        }
+        onSelectItem?.(item);
+        return;
+      }
+
+      if (item.href) {
+        try {
+          if (onNavigate) {
+            onNavigate(item.href, item);
+          } else if (item.external && typeof window !== "undefined") {
+            window.open(item.href, "_blank", "noopener,noreferrer");
+          }
+        } catch (error: unknown) {
+          handleError(error);
+          return;
         }
       }
 
       onSelectItem?.(item);
     },
-    [closeOnSelect, setOpenValue, onNavigate, onSelectItem],
+    [closeOnSelect, setOpenValue, onNavigate, onSelectItem, onCommandError],
   );
 
   const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) {
-      return;
-    }
-
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      const next = findNextEnabledIndex(flatOptions, activeIndex, 1);
-      setActiveByIndex(next);
-      return;
-    }
-
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      const prev = findNextEnabledIndex(flatOptions, activeIndex, -1);
-      setActiveByIndex(prev);
-      return;
-    }
-
-    if (event.key === "Home") {
-      event.preventDefault();
-      setActiveByIndex(findFirstEnabledIndex(flatOptions));
-      return;
-    }
-
-    if (event.key === "End") {
-      event.preventDefault();
-      setActiveByIndex(findLastEnabledIndex(flatOptions));
-      return;
-    }
-
-    if (event.key === "Enter") {
-      const target = event.target;
-      if (
-        target instanceof HTMLElement &&
-        target !== inputRef.current &&
-        (target.tagName === "BUTTON" || target.tagName === "A")
-      ) {
-        return;
-      }
-      if (activeEntry && !activeEntry.scored.item.disabled) {
-        event.preventDefault();
-        executeItem(activeEntry.scored.item);
-      }
+    if (
+      event.defaultPrevented ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229
+    ) {
       return;
     }
 
@@ -1010,6 +1197,45 @@ export function CommandPalette({
           focusables[0]!.focus();
         }
       }
+      return;
+    }
+
+    // Scope command navigation and Enter execution strictly to the combobox input
+    if (event.target !== inputRef.current) {
+      return;
+    }
+
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      const next = findNextEnabledIndex(flatOptions, activeIndex, 1);
+      setActiveByIndex(next);
+      return;
+    }
+
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      const prev = findNextEnabledIndex(flatOptions, activeIndex, -1);
+      setActiveByIndex(prev);
+      return;
+    }
+
+    if (event.key === "Home") {
+      event.preventDefault();
+      setActiveByIndex(findFirstEnabledIndex(flatOptions));
+      return;
+    }
+
+    if (event.key === "End") {
+      event.preventDefault();
+      setActiveByIndex(findLastEnabledIndex(flatOptions));
+      return;
+    }
+
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (activeEntry && !activeEntry.scored.item.disabled) {
+        executeItem(activeEntry.scored.item);
+      }
     }
   };
 
@@ -1025,14 +1251,14 @@ export function CommandPalette({
     return { ...base, ...extra, ...override };
   };
 
-  if (!isOpen) {
+  if (!isRendered) {
     return null;
   }
 
-  const isLoading = asyncStatus === "loading";
+  const isLoading = effectiveAsyncStatus === "loading";
   const isPendingAsync =
-    asyncStatus === "loading" || asyncStatus === "debouncing";
-  const showError = asyncStatus === "error" && asyncError !== null;
+    effectiveAsyncStatus === "loading" || effectiveAsyncStatus === "debouncing";
+  const showError = effectiveAsyncStatus === "error";
   const showEmpty =
     flatOptions.length === 0 && !isPendingAsync && !showError;
 
@@ -1089,44 +1315,49 @@ export function CommandPalette({
           />
         </div>
 
+        {showError && (
+          <div
+            role="alert"
+            data-kitze-cp-error=""
+            className={classNames?.error}
+            style={slotStyle("error")}
+          >
+            {renderError ? (
+              renderError({
+                error: asyncState.error,
+                query: trimmedQuery,
+                retry: retryAsyncSearch,
+              })
+            ) : (
+              <>
+                <span>{errorMessage}</span>
+                <button
+                  type="button"
+                  data-kitze-cp-retry=""
+                  className={classNames?.retryButton}
+                  style={slotStyle("retryButton")}
+                  onClick={retryAsyncSearch}
+                >
+                  {retryLabel}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
         <div
           id={listboxId}
           role="listbox"
           aria-label={listAriaLabel}
           data-kitze-cp-list=""
           className={classNames?.list}
-          style={slotStyle("list")}
-        >
-          {showError && (
-            <div
-              role="alert"
-              data-kitze-cp-error=""
-              className={classNames?.error}
-              style={slotStyle("error")}
-            >
-              {renderError ? (
-                renderError({
-                  error: asyncError,
-                  query: trimmedQuery,
-                  retry: retryAsyncSearch,
-                })
-              ) : (
-                <>
-                  <span>{errorMessage}</span>
-                  <button
-                    type="button"
-                    data-kitze-cp-retry=""
-                    className={classNames?.retryButton}
-                    style={slotStyle("retryButton")}
-                    onClick={retryAsyncSearch}
-                  >
-                    {retryLabel}
-                  </button>
-                </>
-              )}
-            </div>
+          style={slotStyle(
+            "list",
+            !unstyled && filteredGroups.length === 0
+              ? { padding: 0, flex: "0 0 auto" }
+              : undefined,
           )}
-
+        >
           {filteredGroups.map((group, groupIndex) => {
             const headingId = `${baseId}-group-${groupIndex}`;
             return (
@@ -1316,37 +1547,37 @@ export function CommandPalette({
               </div>
             );
           })}
-
-          {isLoading && (
-            <div
-              role="status"
-              aria-live="polite"
-              data-kitze-cp-loading=""
-              className={classNames?.loading}
-              style={slotStyle("loading")}
-            >
-              {renderLoading
-                ? renderLoading({ query: trimmedQuery })
-                : loadingMessage}
-            </div>
-          )}
-
-          {showEmpty && (
-            <div
-              data-kitze-cp-empty=""
-              className={classNames?.empty}
-              style={slotStyle("empty")}
-            >
-              {renderEmpty
-                ? renderEmpty({
-                    query: trimmedQuery,
-                    minQueryLength,
-                    hasAsyncSearch,
-                  })
-                : emptyMessage}
-            </div>
-          )}
         </div>
+
+        {isLoading && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-kitze-cp-loading=""
+            className={classNames?.loading}
+            style={slotStyle("loading")}
+          >
+            {renderLoading
+              ? renderLoading({ query: trimmedQuery })
+              : loadingMessage}
+          </div>
+        )}
+
+        {showEmpty && (
+          <div
+            data-kitze-cp-empty=""
+            className={classNames?.empty}
+            style={slotStyle("empty")}
+          >
+            {renderEmpty
+              ? renderEmpty({
+                  query: trimmedQuery,
+                  minQueryLength,
+                  hasAsyncSearch,
+                })
+              : emptyMessage}
+          </div>
+        )}
 
         {renderFooter && (
           <div
@@ -1366,7 +1597,7 @@ export function CommandPalette({
     </div>
   );
 
-  if (portal && typeof document !== "undefined") {
+  if (isPortalMode && typeof document !== "undefined") {
     const container =
       portal instanceof HTMLElement ? portal : document.body;
     return createPortal(dialogContent, container);

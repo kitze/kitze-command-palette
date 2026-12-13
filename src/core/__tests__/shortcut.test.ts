@@ -96,6 +96,39 @@ describe("formatShortcutKeys & formatShortcutLabel", () => {
     );
   });
 
+  it("formats Enter and Return consistently across helpers on non-Mac platforms", () => {
+    for (const platform of ["windows", "linux"] as const) {
+      for (const key of ["enter", "return"] as const) {
+        // Default style on non-Mac is "text" -> "Enter" everywhere
+        expect(formatShortcutKeys(key, { platform })).toEqual(["Enter"]);
+        expect(formatShortcutLabel(key, { platform })).toBe("Enter");
+        expect(formatShortcutKeys(`mod+${key}`, { platform })).toEqual([
+          "Ctrl",
+          "Enter",
+        ]);
+        expect(formatShortcutLabel(`mod+${key}`, { platform })).toBe(
+          "Ctrl+Enter",
+        );
+
+        // Explicit text style -> "Enter"
+        expect(formatShortcutKeys(key, { platform, style: "text" })).toEqual([
+          "Enter",
+        ]);
+        expect(formatShortcutLabel(key, { platform, style: "text" })).toBe(
+          "Enter",
+        );
+
+        // Explicit symbols style -> "↵"
+        expect(formatShortcutKeys(key, { platform, style: "symbols" })).toEqual(
+          ["↵"],
+        );
+        expect(formatShortcutLabel(key, { platform, style: "symbols" })).toBe(
+          "↵",
+        );
+      }
+    }
+  });
+
   it("resolves item shortcut keys with displayKeys > shortcut > displayShortcut precedence", () => {
     expect(
       resolveItemShortcutKeys(

@@ -3,7 +3,7 @@ import * as React from "react";
 import type {
   AsyncSearchResult,
   CommandGroup,
-  CommandItem,
+  CommandItemBase,
 } from "../core/types";
 
 export function cx(
@@ -41,22 +41,83 @@ export function renderCommandIcon(icon: unknown): React.ReactNode {
 
 const FOCUSABLE_SELECTOR = [
   "a[href]",
-  "button:not([disabled])",
-  "input:not([disabled])",
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  '[tabindex]:not([tabindex="-1"])',
+  "area[href]",
+  "button",
+  "input",
+  "select",
+  "textarea",
+  "iframe",
+  "summary",
+  "[tabindex]",
+  "[contenteditable]",
 ].join(", ");
+
+function isElementVisibleForFocus(el: HTMLElement, stopAt: HTMLElement): boolean {
+  if (
+    typeof window === "undefined" ||
+    typeof window.getComputedStyle !== "function"
+  ) {
+    return true;
+  }
+
+  let resolvedVisibility: string | null = null;
+  let current: HTMLElement | null = el;
+  while (current) {
+    const style = window.getComputedStyle(current);
+    if (style.display === "none") {
+      return false;
+    }
+    if (
+      resolvedVisibility === null &&
+      style.visibility &&
+      style.visibility !== "" &&
+      style.visibility !== "inherit"
+    ) {
+      resolvedVisibility = style.visibility;
+    }
+    if (current === stopAt) {
+      break;
+    }
+    current = current.parentElement;
+  }
+
+  if (resolvedVisibility === "hidden" || resolvedVisibility === "collapse") {
+    return false;
+  }
+
+  return true;
+}
 
 export function getFocusableElements(container: HTMLElement): HTMLElement[] {
   const candidates = Array.from(
     container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
   );
   return candidates.filter((el) => {
+    if (el.tabIndex < 0) {
+      return false;
+    }
     if (el.hasAttribute("disabled") || el.getAttribute("aria-hidden") === "true") {
       return false;
     }
     if (el.hidden) {
+      return false;
+    }
+    try {
+      if (el.matches(":disabled, input[type='hidden']")) {
+        return false;
+      }
+    } catch {
+      if (
+        el.tagName === "INPUT" &&
+        (el as HTMLInputElement).type.toLowerCase() === "hidden"
+      ) {
+        return false;
+      }
+    }
+    if (el.closest("[hidden], [inert]")) {
+      return false;
+    }
+    if (!isElementVisibleForFocus(el, container)) {
       return false;
     }
     return true;
@@ -72,7 +133,9 @@ export function safeScrollIntoView(element: Element | null | undefined): void {
   }
 }
 
-function isCommandGroupLike(value: unknown): value is CommandGroup {
+function isCommandGroupLike<TItem extends CommandItemBase>(
+  value: unknown,
+): value is CommandGroup<TItem> {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -82,25 +145,25 @@ function isCommandGroupLike(value: unknown): value is CommandGroup {
   );
 }
 
-export function normalizeAsyncSearchResult(
-  result: AsyncSearchResult,
+export function normalizeAsyncSearchResult<TItem extends CommandItemBase>(
+  result: AsyncSearchResult<TItem>,
   options: {
     readonly groupId: string;
     readonly heading: string;
     readonly priority?: number;
   },
-): CommandGroup[] {
+): CommandGroup<TItem>[] {
   if (!Array.isArray(result) || result.length === 0) {
     return [];
   }
 
-  const markAsyncItems = (items: readonly CommandItem[]): CommandItem[] =>
+  const markAsyncItems = (items: readonly TItem[]): TItem[] =>
     items.map((item) =>
       item.forceMatch === undefined ? { ...item, forceMatch: true } : item,
     );
 
-  if (isCommandGroupLike(result[0])) {
-    return (result as readonly CommandGroup[])
+  if (isCommandGroupLike<TItem>(result[0])) {
+    return (result as readonly CommandGroup<TItem>[])
       .filter((group) => !group.hidden && group.items.length > 0)
       .map((group) => ({
         ...group,
@@ -110,7 +173,7 @@ export function normalizeAsyncSearchResult(
       }));
   }
 
-  const items = markAsyncItems(result as readonly CommandItem[]);
+  const items = markAsyncItems(result as readonly TItem[]);
   if (items.length === 0) {
     return [];
   }

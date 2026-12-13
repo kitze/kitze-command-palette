@@ -178,4 +178,35 @@ describe("createHotkeysCommandGroup", () => {
     expect(group.items.map((i) => i.id)).toEqual(["enabled"]);
     expect(group.items[0]?.badge).toBe("Shortcut");
   });
+
+  it("preserves async onSelect promises for both resolution and rejection", async () => {
+    let resolved = false;
+    const items: HotkeysCommandLikeItem[] = [
+      {
+        id: "async-ok",
+        label: "Async OK",
+        onSelect: async () => {
+          await Promise.resolve();
+          resolved = true;
+        },
+      },
+      {
+        id: "async-fail",
+        label: "Async Fail",
+        onSelect: async () => {
+          throw new Error("hotkey async boom");
+        },
+      },
+    ];
+
+    const group = createHotkeysCommandGroup(items);
+    const okResult = group.items[0]!.onSelect!(group.items[0]!);
+    expect(okResult).toBeInstanceOf(Promise);
+    await okResult;
+    expect(resolved).toBe(true);
+
+    const failResult = group.items[1]!.onSelect!(group.items[1]!);
+    expect(failResult).toBeInstanceOf(Promise);
+    await expect(failResult).rejects.toThrow("hotkey async boom");
+  });
 });

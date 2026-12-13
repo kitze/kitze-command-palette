@@ -49,9 +49,7 @@ function adaptHotkeyItem<TOptions>(
     displayShortcut: sourceItem.displayShortcut || undefined,
     disabled: sourceItem.disabled,
     onSelect: sourceItem.onSelect
-      ? () => {
-          sourceItem.onSelect?.();
-        }
+      ? () => sourceItem.onSelect?.()
       : undefined,
     meta: sourceItem.meta,
   };

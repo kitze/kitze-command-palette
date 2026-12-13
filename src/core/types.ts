@@ -9,11 +9,7 @@ export type CommandShortcutDisplayStyle = "symbols" | "text";
  */
 export type CommandShortcut = string | readonly string[];
 
-export interface CommandItem<
-  TMeta extends Readonly<Record<string, unknown>> = Readonly<
-    Record<string, unknown>
-  >,
-> {
+export interface CommandItemBase {
   /** Unique identifier for this command item. */
   readonly id: string;
   /** Primary display label shown in the palette and matched first during search. */
@@ -48,15 +44,28 @@ export interface CommandItem<
   readonly forceMatch?: boolean;
   /** Optional explicit score override when `forceMatch` is enabled. */
   readonly score?: number;
-  /** Action invoked when the command is selected. Takes precedence over `href`. */
-  readonly onSelect?: (item: CommandItem<TMeta>) => void | Promise<void>;
   /** Keep the palette open after selecting this item. */
   readonly keepOpen?: boolean;
+  /** Arbitrary consumer metadata. */
+  readonly meta?: unknown;
+}
+
+export interface ExecutableCommandItem<TSelf extends CommandItemBase>
+  extends CommandItemBase {
+  /** Action invoked when the command is selected. Takes precedence over `href`. */
+  readonly onSelect?: (item: TSelf) => void | Promise<void>;
+}
+
+export interface CommandItem<
+  TMeta = Readonly<Record<string, unknown>>,
+> extends CommandItemBase {
+  /** Action invoked when the command is selected. Takes precedence over `href`. */
+  readonly onSelect?: (item: CommandItem<TMeta>) => void | Promise<void>;
   /** Arbitrary consumer metadata. */
   readonly meta?: TMeta;
 }
 
-export interface CommandGroup<TItem extends CommandItem = CommandItem> {
+export interface CommandGroup<TItem extends CommandItemBase = CommandItem> {
   /** Unique identifier for the group. */
   readonly id: string;
   /** Visible section heading for the group. */
@@ -85,7 +94,7 @@ export type CommandMatchField =
   | "multiField"
   | "none";
 
-export interface ScoredCommandItem<TItem extends CommandItem = CommandItem> {
+export interface ScoredCommandItem<TItem extends CommandItemBase = CommandItem> {
   readonly item: TItem;
   /** Normalized match score in `[0, 1]` where `1` is an exact label match. */
   readonly score: number;
@@ -96,7 +105,7 @@ export interface ScoredCommandItem<TItem extends CommandItem = CommandItem> {
   readonly matchIndices?: readonly (readonly [number, number])[];
 }
 
-export interface FilteredCommandGroup<TItem extends CommandItem = CommandItem> {
+export interface FilteredCommandGroup<TItem extends CommandItemBase = CommandItem> {
   readonly id: string;
   readonly heading: string;
   readonly items: readonly ScoredCommandItem<TItem>[];
@@ -153,7 +162,7 @@ export interface HotkeysCommandLikeItem {
   readonly displayKeys?: readonly string[];
   readonly displaySteps?: readonly (readonly string[])[];
   readonly displayShortcut?: string;
-  readonly onSelect?: () => void;
+  readonly onSelect?: () => void | Promise<void>;
   readonly disabled?: boolean;
   readonly scopes?: readonly string[];
   readonly meta?: Readonly<Record<string, unknown>>;
@@ -211,11 +220,11 @@ export interface FormatShortcutOptions {
  * Return grouped `CommandGroup[]` for categorized results (e.g. People, Posts)
  * or a flat `CommandItem[]` to automatically wrap them into a single async group.
  */
-export type AsyncSearchResult =
-  | readonly CommandGroup[]
-  | readonly CommandItem[];
+export type AsyncSearchResult<TItem extends CommandItemBase = CommandItem> =
+  | readonly CommandGroup<TItem>[]
+  | readonly TItem[];
 
-export type AsyncSearchFn = (
+export type AsyncSearchFn<TItem extends CommandItemBase = CommandItem> = (
   query: string,
   signal: AbortSignal,
-) => Promise<AsyncSearchResult>;
+) => Promise<AsyncSearchResult<TItem>>;

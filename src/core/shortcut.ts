@@ -270,7 +270,7 @@ export function formatShortcutToken(
     ) {
       return platform === "windows" ? "Win" : "Super";
     }
-    if (explicitStyle === "text" && lower in NON_MAC_TEXT_OVERRIDES) {
+    if (style === "text" && lower in NON_MAC_TEXT_OVERRIDES) {
       return NON_MAC_TEXT_OVERRIDES[lower]!;
     }
     if (lower in NON_MAC_LABELS) {
